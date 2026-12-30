@@ -9,6 +9,7 @@ import { randomUUID, createHash, timingSafeEqual } from "node:crypto";
 import { mkdirSync, writeFileSync, existsSync, unlinkSync, readFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { dispatchMcp } from "./mcp.mjs";
 import {
   REGIONS,
   createTicket,
@@ -214,6 +215,34 @@ async function handle(req, res) {
 
   if (req.method === "OPTIONS") {
     return json(res, 204, {});
+  }
+
+  if (path === "/mcp" || path === "/api/mcp") {
+    if (req.method !== "POST") {
+      res.writeHead(405, { Allow: "POST, OPTIONS", "Cache-Control": "no-store" });
+      return res.end();
+    }
+    let payload;
+    try {
+      payload = JSON.parse(await readBody(req, 32768));
+    } catch (err) {
+      if (err?.code === "body_too_large") throw err;
+      return json(res, 400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Invalid JSON" } });
+    }
+    let result;
+    try {
+      result = await dispatchMcp(payload, req.headers.authorization);
+    } catch {
+      console.error("mcp_intake_error");
+      return json(res, 500, { jsonrpc: "2.0", id: payload?.id ?? null, error: { code: -32603, message: "Intake operation failed" } });
+    }
+    res.setHeader("Cache-Control", "no-store");
+    if (result.status === 401) res.setHeader("WWW-Authenticate", 'Bearer realm="myproblem-intake"');
+    if (result.status === 202) {
+      res.writeHead(202);
+      return res.end();
+    }
+    return json(res, result.status, result.body);
   }
 
   if (path === "/health") {

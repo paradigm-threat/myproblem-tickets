@@ -2,7 +2,7 @@
  * Regional git tip store — text-only commits into georgia|israel worktrees.
  * No Neon. UUID capability; no public list API (listTipUuids is ops-local only).
  */
-import { randomUUID, createHash, randomBytes } from "node:crypto";
+import { randomUUID, createHash, createHmac, randomBytes } from "node:crypto";
 import {
   mkdirSync,
   readFileSync,
@@ -16,6 +16,7 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import { issueClaim } from "./ticketAuth.mjs";
+import { convertPii } from "./piiConvert.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(__dirname, "../..");
@@ -277,7 +278,7 @@ function writeIndexMd(tip) {
   return `# ${title}\n\n${desc}\n\n_intake: ${tip.intake}_ · _status: ${tip.status}_ · _resolution: ${resolution}_\n`;
 }
 
-export function saveTip(region, tip, intent = "update") {
+export function saveTip(region, tip, intent = "update", { isolatedCommit = false } = {}) {
   tip.region = region;
   tip.updatedAtMs = Date.now();
   const dir = tipDir(region, tip.ticket_uuid);
@@ -305,7 +306,10 @@ export function saveTip(region, tip, intent = "update") {
   }
   git(region, ["add", `tickets/${tip.ticket_uuid}`]);
   try {
-    git(region, ["commit", "-m", `ticket(${tip.ticket_uuid}): ${intent}`]);
+    git(region, [
+      "commit", "-m", `ticket(${tip.ticket_uuid}): ${intent}`,
+      ...(isolatedCommit ? ["--only", "--", `tickets/${tip.ticket_uuid}`] : []),
+    ]);
   } catch (e) {
     // nothing to commit
     if (!String(e.stderr || e.message || e).includes("nothing to commit")) throw e;
@@ -359,6 +363,35 @@ export function rememberTicketIdempotency(region, key, ticket_uuid) {
     for (const old of keys.slice(0, keys.length - 2000)) delete map[old];
   }
   writeIdempotency(region, map);
+}
+
+/** Commit an authenticated draft without minting a public slug or returning ticket capabilities. */
+export function createMcpDraft(region, { account, requestId, title, description, idempotencyKey }) {
+  if (!REGIONS.includes(region) || !existsSync(join(REGIONS_ROOT, region, ".git"))) return null;
+  const tag = (value) => createHmac("sha256", idempotencyKey).update(JSON.stringify(value)).digest("hex");
+  const id = tag(["myproblem-draft", region, account, requestId]);
+  const uuid = `${id.slice(0, 8)}-${id.slice(8, 12)}-4${id.slice(13, 16)}-8${id.slice(17, 20)}-${id.slice(20, 32)}`;
+  const safeTitle = convertPii(title).text;
+  const safeDescription = convertPii(description).text;
+  if (!safeTitle || !safeDescription) return { invalid: true };
+  const digest = tag(["draft-content", safeTitle, safeDescription]);
+  const relative = `tickets/${uuid}/tip.json`;
+  const committed = git(region, ["ls-tree", "HEAD", "--", relative]);
+  if (committed) {
+    const prior = JSON.parse(git(region, ["show", `HEAD:${relative}`]));
+    if (prior.mcp_draft_fingerprint !== digest) {
+      return { conflict: true };
+    }
+    return { receipt: requestId, region, state: "draft", idempotent_replay: true };
+  }
+  const tip = emptyTip(uuid, region);
+  tip.intake = "draft";
+  tip.coachLine = "Draft waiting for private Intake review.";
+  tip.fields.title.value = safeTitle;
+  tip.fields.description.value = safeDescription;
+  tip.mcp_draft_fingerprint = digest;
+  saveTip(region, tip, "mcp-private-draft", { isolatedCommit: true });
+  return { receipt: requestId, region, state: "draft", idempotent_replay: false };
 }
 
 export function createTicket(region, opts = {}) {
@@ -512,7 +545,7 @@ export function loadPublicPost(uuid) {
 export function listPublicPosts() {
   const out = [];
   for (const region of REGIONS) {
-    const dir = join(regionRoot(region), "public");
+    const dir = join(REGIONS_ROOT, region, "public");
     if (!existsSync(dir)) continue;
     for (const name of readdirSync(dir)) {
       if (!name.endsWith(".json")) continue;
